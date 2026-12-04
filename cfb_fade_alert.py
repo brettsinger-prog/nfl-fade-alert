@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 # College football "fade the public" kickoff alert.
 #
-# Same screen as nfl_fade_alert.py, limited to games where at least one team
-# is in the current AP Top 25 (smaller games draw too little betting volume
-# for the splits to mean much). For each such game that kicks off within
-# ALERT_WINDOW_MIN minutes, checks both teams and emails any that qualify:
+# Same screen as nfl_fade_alert.py. During the regular season it was limited
+# to games with an AP Top 25 team (RANKED_ONLY). Since Dec 2026 it checks
+# every game. For each game that kicks off within ALERT_WINDOW_MIN minutes,
+# checks both teams and emails any that qualify:
 #
 #   1. Splits: spread bets% + money% < SPLIT_SUM_MAX  (SportsBettingDime)
 #   2. Line:   over the last LOOKBACK_HOURS the spread either did not move,
 #              or moved TOWARD the faded team (reverse line movement)
 #              (EV Analytics line history)
 #
-# Either team can qualify, ranked or not, as long as the game has a ranked
-# team in it. Each game is evaluated once (state in cfb_fade_alert_state.json).
+# Either team can qualify. Ranked teams are labeled with their AP rank. Each game is evaluated once (state in cfb_fade_alert_state.json).
 # Games that kick off together go in one email.
 #
 # Env:
@@ -36,6 +35,7 @@ SPLIT_SUM_MAX    = 60
 LOOKBACK_HOURS   = 48
 ALERT_WINDOW_MIN = 35
 TOP_N            = 25
+RANKED_ONLY      = False   # True = only games with an AP Top 25 team
 
 # --loop mode. GitHub Actions jobs die at 6h, so a run works for at most
 # RUN_BUDGET_MIN, then starts a fresh run of itself if a check is due within
@@ -53,6 +53,7 @@ EV_PAGE  = "https://evanalytics.com/ncaaf/odds"
 EV_CHART = "https://evanalytics.com/modules/odds/data/chart.php?sport=ncaaf&gid={gid}&tid={tid}&cid=6&parent_cid=6"
 EV_CID   = "6"   # full-game line for college
 RANKINGS_URL = "https://site.api.espn.com/apis/site/v2/sports/football/college-football/rankings"
+TEAMS_URL    = "https://site.api.espn.com/apis/site/v2/sports/football/college-football/teams?limit=1000"
 
 UA  = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/129 Safari/537.36")
@@ -116,11 +117,20 @@ def ap_top25():
     return out
 
 
-def tag_ranks(games, ranks):
+def espn_abbrs():
+    """{(school, mascot): espn_abbr} for every college team ESPN lists."""
+    teams = json.loads(http(TEAMS_URL))["sports"][0]["leagues"][0]["teams"]
+    return {(norm(t["team"].get("location")), (t["team"].get("name") or "").lower()): t["team"].get("abbreviation")
+            for t in teams}
+
+
+def tag_ranks(games, ranks, abbrs=None):
     """Attach home_rank / away_rank and ESPN abbreviations (EV uses ESPN's)."""
+    abbrs = abbrs or {}
     for g in games:
         for side in ("home", "away"):
             rank, espn = ranks.get(g[f"{side}_key"], (None, None))
+            espn = espn or abbrs.get(g[f"{side}_key"])
             g[f"{side}_rank"] = rank
             g[f"{side}_alias"] = {g[side]} | ({espn} if espn else set())
     return games
@@ -144,8 +154,8 @@ def ev_find(game, ev_rows):
     """EV row for this game, plus whether EV's home matches SBD's home.
 
     Abbreviations differ between sites for some schools (IND vs IU), so
-    match on any known alias of either team. The ranked team always has its
-    ESPN abbreviation, which is what EV uses."""
+    match on any known alias of either team. Teams carry their ESPN
+    abbreviation too, which is what EV uses."""
     home, away = game["home_alias"], game["away_alias"]
     for gid, tid, eh, ea in ev_rows:
         if eh in home or ea in away:
@@ -226,7 +236,10 @@ def split_candidates(game):
 def evaluate(game, ev_rows, now_et):
     """Return (qualifiers, notes). qualifiers = list of dicts for the email."""
     if not has_splits(game):
-        return [], [f"{matchup(game)}: no spread splits published"]
+        # Small games (FCS etc.) often have no splits at all. Only worth a note
+        # when a ranked team is involved.
+        ranked = game.get("home_rank") or game.get("away_rank")
+        return [], [f"{matchup(game)}: no spread splits published"] if ranked else []
 
     candidates = split_candidates(game)
     if not candidates:
@@ -294,7 +307,8 @@ def build_email(kickoff, quals, notes):
     if notes:
         lines += ["Other notes"] + [f"  {n}" for n in notes] + [""]
     lines += [
-        f"Screen: games with an AP Top {TOP_N} team only. Spread bets% + money% < {SPLIT_SUM_MAX}, "
+        (f"Screen: games with an AP Top {TOP_N} team only. " if RANKED_ONLY else "Screen: ")
+        + f"Spread bets% + money% < {SPLIT_SUM_MAX}, "
         f"and the line either held or moved toward the faded team over {LOOKBACK_HOURS}h.",
         "Sources: sportsbettingdime.com (splits), evanalytics.com (line history), ESPN (AP poll).",
     ]
@@ -352,14 +366,22 @@ def check_once(now_utc, state, dry_run, games=None):
     for g in due:
         slots.setdefault(g["kickoff"], []).append(g)
 
-    ranks = ev_rows = None
+    ranks = abbrs = ev_rows = None
     for kickoff, slot_games in sorted(slots.items()):
         quals, notes = [], []
         ranked = []
         try:
             if ranks is None:
-                ranks = ap_top25()
-            ranked = [g for g in tag_ranks(slot_games, ranks) if g["home_rank"] or g["away_rank"]]
+                try:
+                    ranks = ap_top25()
+                except Exception:
+                    if RANKED_ONLY:
+                        raise
+                    ranks = {}   # no poll (e.g. after the season): just no rank labels
+            if abbrs is None and not RANKED_ONLY:
+                abbrs = espn_abbrs()
+            tag_ranks(slot_games, ranks, abbrs)
+            ranked = [g for g in slot_games if not RANKED_ONLY or g["home_rank"] or g["away_rank"]]
             for g in ranked:
                 if ev_rows is None and split_candidates(g):
                     ev_rows = ev_game_index()
@@ -375,7 +397,7 @@ def check_once(now_utc, state, dry_run, games=None):
                  dry_run)
         else:
             print(f"{now_et:%Y-%m-%d %H:%M} ET: slot {fmt_kick(kickoff)}, {len(slot_games)} games, "
-                  f"{len(ranked)} with a ranked team, {len(quals)} qualifiers", flush=True)
+                  f"{len(ranked)} checked, {len(quals)} qualifiers", flush=True)
             for g in ranked:
                 print(f"  {matchup(g)}", flush=True)
             if quals:
@@ -389,7 +411,7 @@ def next_check_time(games, state, now_utc):
     """When the next unevaluated game enters the alert window.
 
     Uses every game, ranked or not, so the AP poll is only fetched when a
-    slot is actually checked. Unranked-only slots are skipped quickly."""
+    slot is actually checked."""
     times = [g["kickoff"] - datetime.timedelta(minutes=CHECK_LEAD_MIN)
              for g in games if is_pending(g, state, now_utc)]
     return min(times) if times else None
